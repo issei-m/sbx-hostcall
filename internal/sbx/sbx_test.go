@@ -2,17 +2,28 @@ package sbx
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
+const (
+	idA = "ce950d47-9b4c-4620-a264-b46782644db1"
+	idB = "0f6c1e2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b"
+	idC = "11111111-2222-4333-8444-555555555555"
+)
+
+// fakeSbx writes an sbx that appends its arguments to dir/args and then runs
+// body.
 func fakeSbx(t *testing.T, body string) (path, dir string) {
 	t.Helper()
 	dir = t.TempDir()
 	path = filepath.Join(dir, "sbx")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + dir + "/args'\ncat > '" + dir + "/stdin'\n" + body
+	script := "#!/bin/sh\necho \"$@\" >> '" + dir + "/args'\n" + body
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -28,90 +39,103 @@ func read(t *testing.T, path string) string {
 	return string(b)
 }
 
-func TestSetToken(t *testing.T) {
-	path, dir := fakeSbx(t, "")
-	if err := SetToken(context.Background(), path, "box", "host.docker.internal", "", "tok-123"); err != nil {
-		t.Fatal(err)
-	}
-	want := "secret\nset-custom\n--sandbox\nbox\n--host\nhost.docker.internal\n--env\nSBX_HOSTCALL_TOKEN\n--value-stdin\n"
-	if got := read(t, filepath.Join(dir, "args")); got != want {
-		t.Errorf("args = %q, want %q", got, want)
-	}
-	if got := read(t, filepath.Join(dir, "stdin")); got != "tok-123" {
-		t.Errorf("stdin = %q, want the token without a newline", got)
-	}
-}
-
-func TestSetTokenPlaceholder(t *testing.T) {
-	path, dir := fakeSbx(t, "")
-	if err := SetToken(context.Background(), path, "box", "localhost", "ph-1", "tok"); err != nil {
-		t.Fatal(err)
-	}
-	if got := read(t, filepath.Join(dir, "args")); !strings.HasSuffix(got, "--value-stdin\n--placeholder\nph-1\n") {
-		t.Errorf("args = %q", got)
-	}
-}
-
-func TestSetTokenFailureRedactsToken(t *testing.T) {
-	path, _ := fakeSbx(t, "echo \"sandbox not found; value was secret-tok\" >&2\nexit 3\n")
-	err := SetToken(context.Background(), path, "box", "localhost", "", "secret-tok")
-	if err == nil {
-		t.Fatal("expected an error")
-	}
-	if strings.Contains(err.Error(), "secret-tok") {
-		t.Errorf("error leaks the token: %v", err)
-	}
-	if !strings.Contains(err.Error(), "sandbox not found") || !strings.Contains(err.Error(), "exit status 3") {
-		t.Errorf("error = %v", err)
-	}
-}
-
-func TestPlaceholder(t *testing.T) {
-	path, dir := fakeSbx(t, `cat <<'EOF'
-{"secrets": [{"scope": "global", "type": "service", "name": "github", "secret": "(stored)"}],
- "custom_secrets": [
-  {"scope": "global", "targets": ["localhost"], "env": "SBX_HOSTCALL_TOKEN", "placeholder": "ph-global", "secret": "a***"},
-  {"scope": "box", "targets": ["localhost"], "env": "OTHER", "placeholder": "ph-other", "secret": "b***"},
-  {"scope": "box", "targets": ["localhost"], "env": "SBX_HOSTCALL_TOKEN", "placeholder": "sbx-cs-abc", "secret": "c***", "future": 1}
- ],
- "shadowed_services": [], "env_only_count": 0}
+const listOutput = `cat <<'EOF'
+[
+ {"id": "` + idA + `", "name": "alpha", "agent": "claude", "status": "running", "ports": [], "workspace": "/w", "future": {"x": 1}},
+ {"id": "` + idB + `", "name": "beta", "agent": "codex", "status": "stopped"},
+ {"id": "` + idC + `", "name": "gamma", "agent": "codex", "status": "Running"}
+]
 EOF
-`)
-	got, err := Placeholder(context.Background(), path, "box")
-	if err != nil {
-		t.Fatal(err)
+`
+
+func TestResolve(t *testing.T) {
+	path, dir := fakeSbx(t, listOutput)
+	l := NewLister(context.Background(), path)
+	ctx := context.Background()
+
+	if name, err := l.Resolve(ctx, idA); err != nil || name != "alpha" {
+		t.Errorf("alpha: %q, %v", name, err)
 	}
-	if got != "sbx-cs-abc" {
-		t.Errorf("placeholder = %q", got)
+	if name, err := l.Resolve(ctx, strings.ToUpper(idA)); err != nil || name != "alpha" {
+		t.Errorf("upper-case id: %q, %v", name, err)
 	}
-	if args := read(t, filepath.Join(dir, "args")); args != "secret\nls\n--json\n--sandbox\nbox\n" {
-		t.Errorf("args = %q", args)
+	if name, err := l.Resolve(ctx, idC); err != nil || name != "gamma" {
+		t.Errorf("gamma: %q, %v", name, err)
+	}
+	if name, err := l.Resolve(ctx, idB); !errors.Is(err, ErrNotRunning) || name != "beta" {
+		t.Errorf("stopped beta: %q, %v", name, err)
+	}
+	if _, err := l.Resolve(ctx, "00000000-0000-4000-8000-000000000000"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown id: %v", err)
+	}
+	if got := read(t, filepath.Join(dir, "args")); got != strings.Repeat("ls --json\n", 5) {
+		t.Errorf("args = %q; want one listOutput per call", got)
 	}
 }
 
-func TestPlaceholderNone(t *testing.T) {
-	path, _ := fakeSbx(t, `echo '{"secrets": [], "custom_secrets": [{"scope": "other", "env": "SBX_HOSTCALL_TOKEN", "placeholder": "x"}]}'`)
-	got, err := Placeholder(context.Background(), path, "box")
-	if err != nil || got != "" {
-		t.Errorf("Placeholder = %q, %v; want none", got, err)
+func TestResolveEmptyList(t *testing.T) {
+	path, _ := fakeSbx(t, "echo '[]'")
+	if _, err := NewLister(context.Background(), path).Resolve(context.Background(), idA); !errors.Is(err, ErrNotFound) {
+		t.Errorf("err = %v", err)
 	}
 }
 
-func TestPlaceholderErrors(t *testing.T) {
-	entry := func(ph string) string {
-		return `{"scope": "box", "env": "SBX_HOSTCALL_TOKEN", "placeholder": "` + ph + `"}`
-	}
+func TestResolveErrors(t *testing.T) {
 	for name, tc := range map[string]struct{ body, want string }{
-		"command fails": {"echo 'unknown sandbox box' >&2; exit 2", "unknown sandbox box"},
-		"not json":      {"echo 'SCOPE TARGETS'", "cannot parse"},
-		"duplicate":     {"echo '{\"custom_secrets\": [" + entry("a") + ", " + entry("b") + "]}'", "more than one"},
-		"dash":          {"echo '{\"custom_secrets\": [" + entry("-x") + "]}'", "unexpected placeholder"},
-		"empty":         {"echo '{\"custom_secrets\": [" + entry("") + "]}'", "unexpected placeholder"},
+		"command fails":  {"echo 'error: not signed in to Docker' >&2; exit 1", "not signed in"},
+		"not json":       {"echo 'NAME AGENT STATUS'", "cannot parse"},
+		"wrapped object": {`echo '{"sandboxes": []}'`, "cannot parse"},
+		"no status":      {`echo '[{"id": "` + idA + `", "name": "alpha", "state": "running"}]'`, "lacks"},
+		"no id":          {`echo '[{"sandbox_id": "` + idA + `", "name": "alpha", "status": "running"}]'`, "lacks"},
+		"empty name":     {`echo '[{"id": "` + idA + `", "name": "", "status": "running"}]'`, "lacks"},
+		"numeric status": {`echo '[{"id": "` + idA + `", "name": "alpha", "status": 1}]'`, "cannot parse"},
 	} {
 		path, _ := fakeSbx(t, tc.body)
-		_, err := Placeholder(context.Background(), path, "box")
-		if err == nil || !strings.Contains(err.Error(), tc.want) {
+		_, err := NewLister(context.Background(), path).Resolve(context.Background(), idA)
+		if err == nil || errors.Is(err, ErrNotFound) || errors.Is(err, ErrNotRunning) || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want %q", name, err, tc.want)
 		}
+	}
+}
+
+func TestResolveSharesConcurrentListings(t *testing.T) {
+	path, dir := fakeSbx(t, "sleep 0.3\n"+listOutput)
+	l := NewLister(context.Background(), path)
+	var wg sync.WaitGroup
+	errs := make([]error, 8)
+	for i := range errs {
+		wg.Go(func() { _, errs[i] = l.Resolve(context.Background(), idA) })
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("call %d: %v", i, err)
+		}
+	}
+	if n := strings.Count(read(t, filepath.Join(dir, "args")), "\n"); n != 1 {
+		t.Errorf("sbx ls ran %d times, want 1", n)
+	}
+}
+
+func TestResolveCallerCancel(t *testing.T) {
+	path, _ := fakeSbx(t, "sleep 1\n"+listOutput)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := NewLister(context.Background(), path).Resolve(ctx, idA); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestResolveShutdownKillsListing(t *testing.T) {
+	path, _ := fakeSbx(t, "exec sleep 30\n")
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	start := time.Now()
+	_, err := NewLister(ctx, path).Resolve(context.Background(), idA)
+	if err == nil || errors.Is(err, ErrNotFound) {
+		t.Errorf("err = %v", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("took %v", d)
 	}
 }

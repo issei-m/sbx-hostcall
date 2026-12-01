@@ -1,16 +1,21 @@
 # sbx-hostcall
 
 `sbx-hostcall` is a small daemon for macOS hosts (Apple silicon) that lets
-Docker Sandboxes (`sbx`) sandboxes ask
-the host to run commands that the host's configuration defines in advance,
-typically to obtain credentials or secrets, for example:
+Docker Sandboxes (`sbx`) sandboxes trigger host commands that the host's
+configuration defines in advance. Typical uses:
 
-- `aws-vault export --format=json <profile>` for an AWS `credential_process`
-- `fnox get FOO`
+- fetch AWS credentials with `aws-vault` and write them into the sandbox
+  that asked, for its `credential_process`
+- fetch a value with `fnox` and write it into the sandbox
+- any other fixed host-side action a sandbox should be able to start
 
-A sandbox calls `GET /<call>` over HTTP and receives the command's stdout. The
-request only selects a call by name; nothing else from the request reaches the
-command. See [docs/design.md](docs/design.md) for the design and security model.
+A sandbox sends `POST /<call>` with its `SANDBOX_ID`. The daemon checks with
+`sbx ls --json` that the id belongs to a running sandbox, runs the argv
+configured for that sandbox and call, and answers with a status code only.
+Nothing from the request reaches the command and nothing from the command
+reaches the response. Commands that hand data to the sandbox do it
+themselves with `sbx exec` (see [Delivering files](#delivering-files)). See
+[docs/design.md](docs/design.md) for the design and security model.
 
 ## Build
 
@@ -34,6 +39,7 @@ The configuration is a JSON file, for example
   "port": 47801,
   "sbx_path": "/opt/homebrew/bin/sbx",
   "timeout_seconds": 300,
+  "cooldown_seconds": 30,
   "env": {
     "PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
     "AWS_VAULT_PROMPT": "osascript"
@@ -42,15 +48,13 @@ The configuration is a JSON file, for example
     {
       "name": "claude-myproject",
       "calls": {
-        "aws": ["/opt/homebrew/bin/aws-vault", "export", "--format=json", "my-profile"],
-        "foo": ["/opt/homebrew/bin/fnox", "--config", "/Users/me/myproject/fnox.toml", "get", "FOO"]
+        "aws": ["/Users/me/.local/bin/sbx-deliver-aws", "claude-myproject", "my-profile"]
       }
     },
     {
       "name": "codex-other",
-      "placeholder": "sbx-hostcall-codex-other",
       "calls": {
-        "aws": ["/opt/homebrew/bin/aws-vault", "export", "--format=json", "my-profile"]
+        "aws": ["/Users/me/.local/bin/sbx-deliver-aws", "codex-other", "my-profile"]
       }
     }
   ]
@@ -60,28 +64,36 @@ The configuration is a JSON file, for example
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `port` | yes | Port to listen on (always bound to `127.0.0.1`) |
-| `sbx_path` | yes | Absolute path to the `sbx` CLI |
-| `secret_host` | no | Value passed to `sbx secret set-custom --host`; defaults to `localhost`, which the sbx proxy matches after rewriting `host.docker.internal` |
-| `timeout_seconds` | no | Timeout for each request, including waiting for an identical command; defaults to 300 |
+| `sbx_path` | yes | Absolute path to the `sbx` CLI, used for `sbx ls --json` |
+| `timeout_seconds` | no | Timeout for each run, including waiting for an identical command; defaults to 300 |
+| `cooldown_seconds` | no | How long an argv is refused (429) after it failed or timed out; defaults to 30, 0 disables |
 | `env` | no | Environment variables overlaid on the daemon's environment for commands |
-| `sandboxes` | yes | Sandboxes allowed to call the daemon |
+| `sandboxes` | yes | Sandboxes allowed to trigger calls |
 
 Each sandbox has:
 
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `name` | yes | The sbx sandbox name |
-| `placeholder` | no | Placeholder to register the token under. Defaults to the one already registered for the sandbox, or one sbx generates on first registration. Must not contain `{rand}` |
 | `calls` | yes | Map from call name to argv; `argv[0]` must be an absolute path to an executable |
 
 Commands run without a shell, so write each argument as a separate array
-element; `~`, `$VAR` and globs are not expanded. Identical commands (same
-argv) run one at a time, so two sandboxes sharing an aws-vault profile do not
-trigger two MFA prompts at once. Results are never cached.
+element; `~`, `$VAR` and globs are not expanded. The daemon does not tell a
+command which sandbox triggered it, so put the sandbox name in argv when the
+command needs it. stdin and stdout are `/dev/null`; only the exit status
+counts.
+
+Identical commands (same argv) run one at a time, and requests for a call
+that is already running wait for that run instead of starting another, so a
+burst of requests shows one MFA prompt, not many. After a failure the argv
+cools down for `cooldown_seconds`. Results are never cached.
+
+Every call must be harmless when triggered at any time by its own sandbox or
+by any host process; see [docs/design.md](docs/design.md#security).
 
 The file is validated strictly at startup: unknown fields, invalid names,
-empty or relative argv, missing executables and values starting with `-` that
-would be passed to `sbx` are rejected.
+empty or relative argv, missing executables and sandbox names starting with
+`-` are rejected.
 
 ## Running
 
@@ -89,52 +101,35 @@ would be passed to `sbx` are rejected.
 sbx-hostcall serve -config ~/.config/sbx-hostcall/config.json [-debug]
 ```
 
-On every start the daemon binds the port, then for each configured sandbox
-looks up the placeholder already registered for it, generates a fresh token
-and registers it with
+The daemon binds the port and serves; it registers nothing with sbx. Sandbox
+names are resolved from ids on every request, so sandboxes may be created,
+stopped and recreated freely. Restart the daemon after changing the
+configuration.
 
-```sh
-sbx secret ls --json --sandbox <name>
-sbx secret set-custom --sandbox <name> --host <secret_host> --env SBX_HOSTCALL_TOKEN --value-stdin [--placeholder <placeholder>]
-```
-
-The placeholder stays the same across restarts: the configured `placeholder`
-if set, else the one already registered, else one sbx generates on the first
-registration. sbx refuses to register `SBX_HOSTCALL_TOKEN` again under a
-different placeholder, so a configured `placeholder` that differs from the
-registered one is reported and that sandbox is skipped; remove `placeholder` from the
-configuration, or remove the registered secret with `sbx secret rm`. Each
-`registered sandbox` log line shows the placeholder.
-
-Inside the sandbox, `SBX_HOSTCALL_TOKEN` holds the placeholder, which the sbx
-proxy replaces with the real token on the way out. sbx sets the variable only
-when a sandbox is created, not when it is restarted, so a sandbox created
-before its first registration does not have it; set it yourself to the
-placeholder from the log (see [Sandbox side](#sandbox-side)). Tokens are valid only while the
-daemon that created them runs. A sandbox whose registration fails is logged
-and skipped; the daemon exits if none succeeds. Restart the daemon after
-changing the configuration and whenever a sandbox was skipped, for example
-because it did not exist yet.
-
-The daemon logs one line per request (time, sandbox, call, status, duration)
-to stderr. Tokens and command output are never logged. Command stderr is
-discarded unless `-debug` is given, in which case it is logged.
+The daemon logs one line per request (time, sandbox, call, status, duration,
+and a reason for refusals) to stderr. Sandbox ids and command output are
+never logged. Command stderr is discarded unless `-debug` is given, in which
+case it is logged.
 
 SIGINT or SIGTERM stops the daemon: it stops accepting requests and kills
 running commands.
 
 ### Responses
 
+Every response is a bare status code with an empty body.
+
 | Status | Meaning |
 | --- | --- |
-| 200 | The command's stdout (`application/octet-stream`) |
-| 401 | Missing or unknown token |
-| 403 | Unexpected `Host` header |
-| 404 | No such call for this sandbox |
-| 405 | Method other than `GET` |
-| 502 | The command failed or wrote more than 1 MiB to stdout |
+| 204 | The command exited with status 0 |
+| 403 | Unexpected `Host` header, or a browser request (`Origin` or `Sec-Fetch-*` present) |
+| 404 | Missing, malformed or unknown sandbox id, sandbox not running or not configured, or no such call |
+| 405 | Method other than `POST` |
+| 429 | The command failed recently and is cooling down |
+| 502 | The command failed, or `sbx ls --json` failed |
 | 503 | The daemon is shutting down |
 | 504 | The command timed out |
+
+The log tells which of the 404 cases applied.
 
 ## Network policy
 
@@ -147,30 +142,63 @@ sbx policy allow network --sandbox <name> localhost:<PORT>
 
 Do not allow the port for sandboxes that are not in the configuration.
 
+## Delivering files
+
+A call's command can deliver data into its sandbox with `sbx exec -i`,
+writing a temporary file and renaming it so that readers never see a partial
+file. For example, `~/.local/bin/sbx-deliver-aws` on the host:
+
+```bash
+#!/bin/bash
+# Usage: sbx-deliver-aws <sandbox> <aws-vault profile>
+# Writes credential_process JSON to ~/.sbx-hostcall/aws inside the sandbox.
+set -euo pipefail
+sandbox=$1 profile=$2
+creds=$(aws-vault export --format=json "$profile")
+printf '%s' "$creds" | sbx exec -i --no-progress "$sandbox" sh -c '
+  set -eu
+  umask 077
+  dir="$HOME/.sbx-hostcall"
+  mkdir -p "$dir"
+  tmp=$(mktemp "$dir/.aws.XXXXXX")
+  trap "rm -f \"\$tmp\"" EXIT
+  cat > "$tmp"
+  mv -f "$tmp" "$dir/aws"
+'
+```
+
+The credentials stay out of argv and the environment of every process; only
+pipes carry them. The daemon answers 204 only after the script exits, so the
+file is in place when the sandbox's request returns. The daemon refuses
+calls for sandboxes that are not running, but `sbx exec` itself starts a
+stopped sandbox; see [docs/design.md](docs/design.md#stopped-sandboxes).
+
 ## Sandbox side
 
-Use `curl` with `--max-time 330`, which is longer than the daemon's default
-timeout of 300 seconds.
-
-If the sandbox was created before the daemon first registered it,
-`SBX_HOSTCALL_TOKEN` is not set. Set it to the placeholder shown in the
-daemon's `registered sandbox` log line, for example in
-`/etc/sandbox-persistent.sh`. The placeholder is not a secret:
+A small helper, for example `~/.local/bin/hostcall` inside the sandbox:
 
 ```sh
-export SBX_HOSTCALL_TOKEN=sbx-cs-xxxxxxxxxxxxxxxx
+#!/bin/sh
+# Usage: hostcall <call>
+exec curl -fsS --max-time 360 -o /dev/null -X POST \
+  -H "Sbx-Sandbox-Id: $SANDBOX_ID" "http://host.docker.internal:47801/$1"
 ```
 
-AWS credentials via `credential_process`:
+`--max-time 360` covers the daemon's default timeout of 300 seconds plus up
+to 30 seconds for `sbx ls`. `SANDBOX_ID` is set by sbx in every sandbox.
 
-```sh
-aws configure set credential_process "sh -c 'exec curl -fsS --max-time 330 -H \"Authorization: Bearer \$SBX_HOSTCALL_TOKEN\" http://host.docker.internal:<PORT>/aws'"
+AWS credentials via `credential_process`, in `~/.aws/config`:
+
+```ini
+[default]
+credential_process = sh -c '"$HOME/.local/bin/hostcall" aws && cat "$HOME/.sbx-hostcall/aws"'
 ```
 
-A value as an environment variable, for example in `/etc/sandbox-persistent.sh`:
+A value as an environment variable, assuming a call `foo` that delivers
+`~/.sbx-hostcall/foo`:
 
 ```sh
-export FOO="$(curl -fsS --max-time 330 -H "Authorization: Bearer $SBX_HOSTCALL_TOKEN" http://host.docker.internal:<PORT>/foo)"
+"$HOME/.local/bin/hostcall" foo && export FOO="$(cat "$HOME/.sbx-hostcall/foo")"
 ```
 
 ## Running under launchd
@@ -224,6 +252,10 @@ launchctl bootout gui/$(id -u)/com.github.issei-m.sbx-hostcall
 tail -f ~/Library/Logs/sbx-hostcall.log
 ```
 
-With `KeepAlive` set to restart only on failure, launchd retries when the
-daemon exits because no sandbox could be registered (for example, when the
-sbx daemon is not up yet at login).
+With `KeepAlive` set to restart only on failure, launchd restarts the daemon
+if it exits with an error, for example because the port is taken.
+
+The daemon runs `sbx ls --json` on requests and your commands may run
+`sbx exec`, so the `env` map must give them what `sbx` needs under launchd. If
+requests get 502 and the log shows `cannot resolve the sandbox id`, run
+`sbx ls --json` with the same environment to see why.

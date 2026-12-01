@@ -1,5 +1,6 @@
-// Package runner executes configured commands: no shell, stdin from
-// /dev/null, each in its own process group, with identical argv serialized.
+// Package runner executes configured commands: no shell, stdin and stdout
+// on /dev/null, each in its own process group, with identical argv
+// serialized and held back for a cooldown after a failure.
 package runner
 
 import (
@@ -16,8 +17,6 @@ import (
 )
 
 const (
-	// MaxOutput is the largest stdout a command may produce.
-	MaxOutput = 1 << 20
 	maxStderr = 64 << 10
 	// waitDelay bounds how long Wait blocks on pipes held open by stray
 	// descendants after the command itself has exited or been killed.
@@ -25,35 +24,46 @@ const (
 )
 
 var (
-	ErrFailed         = errors.New("command failed")
-	ErrOutputTooLarge = errors.New("command output too large")
-	ErrTimeout        = errors.New("command timed out")
-	ErrCanceled       = errors.New("command canceled")
+	ErrFailed      = errors.New("command failed")
+	ErrTimeout     = errors.New("command timed out")
+	ErrCanceled    = errors.New("command canceled")
+	ErrCoolingDown = errors.New("command is cooling down after a failure")
 )
 
-// Result holds a command's stdout, and its stderr when capture is enabled.
+// Result holds a command's stderr when capture is enabled.
 type Result struct {
-	Stdout []byte
 	Stderr []byte
 }
 
-// Runner runs commands with a fixed environment and timeout.
+// Runner runs commands with a fixed environment, timeout and cooldown.
 type Runner struct {
 	env           []string
 	timeout       time.Duration
+	cooldown      time.Duration
 	captureStderr bool
 
 	mu    sync.Mutex
-	locks map[string]chan struct{}
+	slots map[string]*slot
 }
 
-// New returns a Runner. env is the complete environment for commands.
-func New(env []string, timeout time.Duration, captureStderr bool) *Runner {
+// slot is the per-argv state.
+type slot struct {
+	lock chan struct{}
+	// until is when the cooldown after the last failure ends; guarded by
+	// Runner.mu.
+	until time.Time
+}
+
+// New returns a Runner. env is the complete environment for commands. After
+// a run fails or times out, the same argv is refused with ErrCoolingDown for
+// cooldown; zero disables the cooldown.
+func New(env []string, timeout, cooldown time.Duration, captureStderr bool) *Runner {
 	return &Runner{
 		env:           env,
 		timeout:       timeout,
+		cooldown:      cooldown,
 		captureStderr: captureStderr,
-		locks:         map[string]chan struct{}{},
+		slots:         map[string]*slot{},
 	}
 }
 
@@ -79,33 +89,51 @@ func MergeEnv(base []string, overlay map[string]string) []string {
 
 // Run executes argv. The timeout covers the whole call, including time spent
 // waiting for an identical command to finish. Canceling ctx kills the
-// command and yields ErrCanceled.
+// command and yields ErrCanceled. During the cooldown that follows a failed
+// or timed-out run of the same argv, Run returns ErrCoolingDown without
+// running anything; this holds both on entry and after waiting for the lock,
+// so callers queued behind a failing run do not run it again.
 func (r *Runner) Run(ctx context.Context, argv []string) (Result, error) {
 	ctx, cancel := context.WithTimeoutCause(ctx, r.timeout, ErrTimeout)
 	defer cancel()
 
-	lock := r.lock(argv)
+	sl := r.slot(argv)
+	if r.coolingDown(sl) {
+		return Result{}, ErrCoolingDown
+	}
 	select {
-	case lock <- struct{}{}:
-		defer func() { <-lock }()
+	case sl.lock <- struct{}{}:
+		defer func() { <-sl.lock }()
 	case <-ctx.Done():
 		return Result{}, ctxErr(ctx)
 	}
 	if ctx.Err() != nil {
 		return Result{}, ctxErr(ctx)
 	}
+	if r.coolingDown(sl) {
+		return Result{}, ErrCoolingDown
+	}
 
+	res, err := r.run(ctx, argv)
+	if err != nil && !errors.Is(err, ErrCanceled) && r.cooldown > 0 {
+		r.mu.Lock()
+		sl.until = time.Now().Add(r.cooldown)
+		r.mu.Unlock()
+	}
+	return res, err
+}
+
+func (r *Runner) run(ctx context.Context, argv []string) (Result, error) {
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Env = r.env
-	cmd.Stdin = nil // the null device
+	cmd.Stdin = nil  // the null device
+	cmd.Stdout = nil // the null device
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 	cmd.WaitDelay = waitDelay
 
-	stdout := &limitedBuffer{limit: MaxOutput}
-	cmd.Stdout = stdout
 	var stderr *limitedBuffer
 	if r.captureStderr {
 		stderr = &limitedBuffer{limit: maxStderr}
@@ -123,28 +151,30 @@ func (r *Runner) Run(ctx context.Context, argv []string) (Result, error) {
 			return res, ctxErr(ctx)
 		}
 		// ErrWaitDelay alone means the command succeeded but a descendant
-		// kept stdout open; the command's own output is complete.
+		// kept stderr open.
 		if !errors.Is(err, exec.ErrWaitDelay) {
 			return res, fmt.Errorf("%w: %v", ErrFailed, err)
 		}
 	}
-	if stdout.overflow {
-		return res, ErrOutputTooLarge
-	}
-	res.Stdout = stdout.buf.Bytes()
 	return res, nil
 }
 
-func (r *Runner) lock(argv []string) chan struct{} {
+func (r *Runner) slot(argv []string) *slot {
 	key := strings.Join(argv, "\x00")
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	l, ok := r.locks[key]
+	sl, ok := r.slots[key]
 	if !ok {
-		l = make(chan struct{}, 1)
-		r.locks[key] = l
+		sl = &slot{lock: make(chan struct{}, 1)}
+		r.slots[key] = sl
 	}
-	return l
+	return sl
+}
+
+func (r *Runner) coolingDown(sl *slot) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return time.Now().Before(sl.until)
 }
 
 func ctxErr(ctx context.Context) error {
@@ -157,15 +187,13 @@ func ctxErr(ctx context.Context) error {
 // limitedBuffer keeps up to limit bytes and silently discards the rest so
 // the command is not disturbed by a closed pipe.
 type limitedBuffer struct {
-	buf      bytes.Buffer
-	limit    int
-	overflow bool
+	buf   bytes.Buffer
+	limit int
 }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
 	if room := b.limit - b.buf.Len(); len(p) > room {
 		b.buf.Write(p[:max(room, 0)])
-		b.overflow = true
 		return len(p), nil
 	}
 	return b.buf.Write(p)

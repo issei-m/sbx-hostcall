@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -14,8 +13,12 @@ import (
 	"sync"
 	"testing"
 	"time"
+)
 
-	"github.com/issei-m/sbx-hostcall/internal/config"
+const (
+	idAlpha   = "ce950d47-9b4c-4620-a264-b46782644db1"
+	idBeta    = "0f6c1e2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b"
+	idStopped = "11111111-2222-4333-8444-555555555555"
 )
 
 type syncBuffer struct {
@@ -52,39 +55,24 @@ func freePort(t *testing.T) int {
 	return ln.Addr().(*net.TCPAddr).Port
 }
 
-// setup writes a fake sbx that, like the real one, keeps one custom secret per
-// sandbox keyed by its placeholder: "secret ls --json --sandbox <name>" lists
-// dir/<name>.placeholder, and "secret set-custom" fails if a different
-// placeholder is already registered, generates one if none is given, and
-// stores the token in dir/<name>.token. It fails for the sandbox "broken".
+// setup writes a fake sbx whose "ls --json" lists alpha and beta as running
+// and gamma as stopped, and a tool that records its argument and the
+// configured environment in dir/<arg>.out, or with "sleep" blocks.
 func setup(t *testing.T, port int) (configPath, dir string) {
 	t.Helper()
 	dir = t.TempDir()
 	sbxPath := filepath.Join(dir, "sbx")
 	writeScript(t, sbxPath, `echo "$@" >> '`+dir+`/sbx.log'
-if [ "$2" = ls ]; then
-	name=$5
-	[ "$name" = broken ] && { echo "no such sandbox" >&2; exit 1; }
-	if [ -f '`+dir+`/'"$name.placeholder" ]; then
-		printf '{"secrets":[],"custom_secrets":[{"scope":"global","env":"SBX_HOSTCALL_TOKEN","placeholder":"ph-global"},{"scope":"%s","targets":["localhost"],"env":"SBX_HOSTCALL_TOKEN","placeholder":"%s","secret":"abc***"}]}' "$name" "$(cat '`+dir+`/'"$name.placeholder")"
-	else
-		printf '{"secrets":[],"custom_secrets":[]}'
-	fi
-	exit 0
-fi
-name=$4 ph=${11}
-[ "$name" = broken ] && { echo "no such sandbox" >&2; exit 1; }
-if [ -f '`+dir+`/'"$name.placeholder" ]; then
-	old=$(cat '`+dir+`/'"$name.placeholder")
-	[ "$ph" = "$old" ] || { echo "custom secret env \"SBX_HOSTCALL_TOKEN\" already exists in scope \"$name\" with placeholder \"$old\"" >&2; exit 1; }
-fi
-[ -n "$ph" ] || ph=sbx-cs-gen-$name
-printf '%s' "$ph" > '`+dir+`/'"$name.placeholder"
-cat > '`+dir+`/'"$name.token"
+[ "$*" = "ls --json" ] || exit 2
+printf '%s' '[{"id": "`+idAlpha+`", "name": "alpha", "agent": "claude", "status": "running"},
+ {"id": "`+idBeta+`", "name": "beta", "agent": "codex", "status": "running"},
+ {"id": "`+idStopped+`", "name": "gamma", "agent": "codex", "status": "stopped"}]'
 `)
 	tool := filepath.Join(dir, "tool")
 	writeScript(t, tool, `[ "$1" = sleep ] && { touch '`+dir+`/slow.started'; exec sleep 30; }
-printf '%s:%s' "$1" "$GREETING"`)
+printf '%s:%s' "$1" "$GREETING" > '`+dir+`/'"$1.out"
+echo "stdout is discarded"
+`)
 
 	configPath = filepath.Join(dir, "config.json")
 	cfg := `{
@@ -93,8 +81,8 @@ printf '%s:%s' "$1" "$GREETING"`)
 		"env": {"GREETING": "hello"},
 		"sandboxes": [
 			{"name": "alpha", "calls": {"get": ["` + tool + `", "alpha"], "slow": ["` + tool + `", "sleep"]}},
-			{"name": "beta", "placeholder": "ph-beta", "calls": {"get": ["` + tool + `", "beta"]}},
-			{"name": "broken", "calls": {"get": ["` + tool + `", "broken"]}}
+			{"name": "beta", "calls": {"get": ["` + tool + `", "beta"]}},
+			{"name": "gamma", "calls": {"get": ["` + tool + `", "gamma"]}}
 		]
 	}`
 	if err := os.WriteFile(configPath, []byte(cfg), 0o600); err != nil {
@@ -103,15 +91,15 @@ printf '%s:%s' "$1" "$GREETING"`)
 	return configPath, dir
 }
 
-func get(t *testing.T, port int, path, token string) (int, string) {
+func post(t *testing.T, port int, path, id string) (int, string) {
 	t.Helper()
-	req, err := http.NewRequest(http.MethodGet, "http://127.0.0.1:"+strconv.Itoa(port)+path, nil)
+	req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+strconv.Itoa(port)+path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	req.Host = "host.docker.internal:" + strconv.Itoa(port)
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+	if id != "" {
+		req.Header.Set("Sbx-Sandbox-Id", id)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -122,9 +110,9 @@ func get(t *testing.T, port int, path, token string) (int, string) {
 	return resp.StatusCode, string(body)
 }
 
-func readToken(t *testing.T, dir, name string) string {
+func readFile(t *testing.T, path string) string {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join(dir, name+".token"))
+	b, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +130,7 @@ func TestServe(t *testing.T) {
 
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		if code, _ := get(t, port, "/get", ""); code == http.StatusUnauthorized {
+		if code, _ := post(t, port, "/get", ""); code == http.StatusNotFound {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -150,43 +138,36 @@ func TestServe(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-
-	tokA, tokB := readToken(t, dir, "alpha"), readToken(t, dir, "beta")
-	if tokA == tokB || len(tokA) != 43 {
-		t.Fatalf("tokens %q %q", tokA, tokB)
+	if _, err := os.Stat(filepath.Join(dir, "sbx.log")); !os.IsNotExist(err) {
+		t.Error("sbx was called at startup or for a request without an id")
 	}
-	if code, body := get(t, port, "/get", tokA); code != 200 || body != "alpha:hello" {
+
+	if code, body := post(t, port, "/get", idAlpha); code != 204 || body != "" {
 		t.Errorf("alpha: %d %q", code, body)
 	}
-	if code, body := get(t, port, "/get", tokB); code != 200 || body != "beta:hello" {
-		t.Errorf("beta: %d %q", code, body)
+	if got := readFile(t, filepath.Join(dir, "alpha.out")); got != "alpha:hello" {
+		t.Errorf("alpha ran with %q", got)
 	}
-	if code, _ := get(t, port, "/slow", tokB); code != 404 {
+	if code, _ := post(t, port, "/get", idBeta); code != 204 {
+		t.Errorf("beta: %d", code)
+	}
+	if code, _ := post(t, port, "/slow", idBeta); code != 404 {
 		t.Errorf("beta calling alpha's call: %d", code)
 	}
-
-	sbxLog, _ := os.ReadFile(filepath.Join(dir, "sbx.log"))
-	for _, call := range []string{
-		"secret ls --json --sandbox alpha\n",
-		"secret set-custom --sandbox alpha --host localhost --env SBX_HOSTCALL_TOKEN --value-stdin\n",
-		"secret set-custom --sandbox beta --host localhost --env SBX_HOSTCALL_TOKEN --value-stdin --placeholder ph-beta\n",
-	} {
-		if !strings.Contains(string(sbxLog), call) {
-			t.Errorf("missing sbx call %q:\n%s", call, sbxLog)
-		}
+	if code, _ := post(t, port, "/get", idStopped); code != 404 {
+		t.Errorf("stopped gamma: %d", code)
 	}
-	if out := logs.String(); !strings.Contains(out, "sandbox=alpha placeholder=sbx-cs-gen-alpha") ||
-		!strings.Contains(out, "sandbox=beta placeholder=ph-beta") {
-		t.Errorf("placeholders not logged:\n%s", out)
+	if _, err := os.Stat(filepath.Join(dir, "gamma.out")); !os.IsNotExist(err) {
+		t.Error("a call ran for a stopped sandbox")
 	}
-	if strings.Contains(string(sbxLog), tokA) {
-		t.Error("token passed through argv")
+	if sbxLog := readFile(t, filepath.Join(dir, "sbx.log")); sbxLog != strings.Repeat("ls --json\n", 4) {
+		t.Errorf("sbx calls:\n%s", sbxLog)
 	}
 
 	// A command in flight is killed on shutdown and its request gets 503.
 	slow := make(chan int, 1)
 	go func() {
-		code, _ := get(t, port, "/slow", tokA)
+		code, _ := post(t, port, "/slow", idAlpha)
 		slow <- code
 	}()
 	for {
@@ -211,62 +192,20 @@ func TestServe(t *testing.T) {
 	if code := <-slow; code != http.StatusServiceUnavailable {
 		t.Errorf("in-flight request: %d, want 503", code)
 	}
-	if code, _ := get(t, port, "/get", tokA); code != 0 {
+	if code, _ := post(t, port, "/get", idAlpha); code != 0 {
 		t.Errorf("still serving after shutdown: %d", code)
 	}
 
 	out := logs.String()
-	if !strings.Contains(out, "cannot register sandbox") || !strings.Contains(out, "sandbox=broken") {
-		t.Errorf("registration failure not logged:\n%s", out)
+	for _, want := range []string{"sandbox=alpha call=get status=204", "sandbox=gamma call=get status=404"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log lacks %q:\n%s", want, out)
+		}
 	}
-	for _, secret := range []string{tokA, tokB, "alpha:hello"} {
+	for _, secret := range []string{idAlpha, idBeta, "stdout is discarded"} {
 		if strings.Contains(out, secret) {
 			t.Errorf("log contains %q", secret)
 		}
-	}
-}
-
-func TestRegisterKeepsPlaceholder(t *testing.T) {
-	configPath, dir := setup(t, freePort(t))
-	cfg, err := config.Load(configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 2; i++ {
-		logs := &syncBuffer{}
-		logger := slog.New(slog.NewTextHandler(logs, nil))
-		if n := register(context.Background(), cfg, logger).Len(); n != 2 {
-			t.Fatalf("start %d: %d sandboxes registered:\n%s", i+1, n, logs)
-		}
-		if !strings.Contains(logs.String(), "sandbox=alpha placeholder=sbx-cs-gen-alpha") {
-			t.Errorf("start %d:\n%s", i+1, logs)
-		}
-	}
-	sbxLog, _ := os.ReadFile(filepath.Join(dir, "sbx.log"))
-	if !strings.Contains(string(sbxLog), "--sandbox alpha --host localhost --env SBX_HOSTCALL_TOKEN --value-stdin --placeholder sbx-cs-gen-alpha\n") {
-		t.Errorf("second start did not reuse the placeholder:\n%s", sbxLog)
-	}
-}
-
-func TestRegisterPlaceholderMismatch(t *testing.T) {
-	configPath, dir := setup(t, freePort(t))
-	if err := os.WriteFile(filepath.Join(dir, "beta.placeholder"), []byte("sbx-cs-old"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := config.Load(configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	logs := &syncBuffer{}
-	if n := register(context.Background(), cfg, slog.New(slog.NewTextHandler(logs, nil))).Len(); n != 1 {
-		t.Errorf("%d sandboxes registered, want only alpha", n)
-	}
-	if out := logs.String(); !strings.Contains(out, "sandbox=beta") || !strings.Contains(out, `already registered with placeholder \"sbx-cs-old\", not the configured \"ph-beta\"`) {
-		t.Errorf("mismatch not explained:\n%s", out)
-	}
-	sbxLog, _ := os.ReadFile(filepath.Join(dir, "sbx.log"))
-	if strings.Contains(string(sbxLog), "set-custom --sandbox beta") {
-		t.Errorf("set-custom was called for beta:\n%s", sbxLog)
 	}
 }
 
@@ -276,21 +215,7 @@ func TestServePortInUse(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	port := ln.Addr().(*net.TCPAddr).Port
-	configPath, dir := setup(t, port)
-
-	if code := run(context.Background(), []string{"serve", "-config", configPath}, io.Discard); code != 1 {
-		t.Errorf("exit code = %d, want 1", code)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "sbx.log")); !os.IsNotExist(err) {
-		t.Error("sbx was called although the port could not be bound")
-	}
-}
-
-func TestServeNothingRegistered(t *testing.T) {
-	port := freePort(t)
-	configPath, dir := setup(t, port)
-	writeScript(t, filepath.Join(dir, "sbx"), "exit 1\n")
+	configPath, _ := setup(t, ln.Addr().(*net.TCPAddr).Port)
 	if code := run(context.Background(), []string{"serve", "-config", configPath}, io.Discard); code != 1 {
 		t.Errorf("exit code = %d, want 1", code)
 	}

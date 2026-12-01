@@ -28,7 +28,7 @@ func TestParseValid(t *testing.T) {
 		"env": {"PATH": "/usr/bin:/bin", "AWS_VAULT_PROMPT": "osascript"},
 		"sandboxes": [
 			{"name": "claude-proj", "calls": {"aws": ["` + tool + `", "export", "--format=json", "dev"]}},
-			{"name": "other.box_2", "placeholder": "sbx-ph-123", "calls": {"foo": ["` + tool + `"]}}
+			{"name": "other.box_2", "calls": {"foo": ["` + tool + `"]}}
 		]
 	}`))
 	if err != nil {
@@ -37,16 +37,13 @@ func TestParseValid(t *testing.T) {
 	if cfg.Port != 18080 || cfg.SbxPath != sbxPath {
 		t.Errorf("port/sbx_path = %d %q", cfg.Port, cfg.SbxPath)
 	}
-	if cfg.SecretHost != "localhost" {
-		t.Errorf("secret_host default = %q", cfg.SecretHost)
-	}
-	if cfg.Timeout != 300*time.Second {
-		t.Errorf("timeout default = %v", cfg.Timeout)
+	if cfg.Timeout != 300*time.Second || cfg.Cooldown != 30*time.Second {
+		t.Errorf("timeout/cooldown defaults = %v %v", cfg.Timeout, cfg.Cooldown)
 	}
 	if cfg.Env["AWS_VAULT_PROMPT"] != "osascript" {
 		t.Errorf("env = %v", cfg.Env)
 	}
-	if len(cfg.Sandboxes) != 2 || cfg.Sandboxes[1].Placeholder != "sbx-ph-123" {
+	if len(cfg.Sandboxes) != 2 || cfg.Sandboxes[1].Name != "other.box_2" {
 		t.Fatalf("sandboxes = %+v", cfg.Sandboxes)
 	}
 	if got := strings.Join(cfg.Sandboxes[0].Calls["aws"], " "); got != tool+" export --format=json dev" {
@@ -57,13 +54,13 @@ func TestParseValid(t *testing.T) {
 func TestParseOverrides(t *testing.T) {
 	dir := t.TempDir()
 	sbxPath := writeExec(t, dir, "sbx", 0o755)
-	cfg, err := Parse([]byte(`{"port": 1, "sbx_path": "` + sbxPath + `", "secret_host": "localhost:18080",
-		"timeout_seconds": 5, "sandboxes": [{"name": "a", "calls": {"x": ["` + sbxPath + `"]}}]}`))
+	cfg, err := Parse([]byte(`{"port": 1, "sbx_path": "` + sbxPath + `",
+		"timeout_seconds": 5, "cooldown_seconds": 0, "sandboxes": [{"name": "a", "calls": {"x": ["` + sbxPath + `"]}}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.SecretHost != "localhost:18080" || cfg.Timeout != 5*time.Second {
-		t.Errorf("got %q %v", cfg.SecretHost, cfg.Timeout)
+	if cfg.Timeout != 5*time.Second || cfg.Cooldown != 0 {
+		t.Errorf("got %v %v", cfg.Timeout, cfg.Cooldown)
 	}
 }
 
@@ -88,19 +85,17 @@ func TestParseInvalid(t *testing.T) {
 		"port too large":     `{"port": 70000, "sbx_path": "` + sbxPath + `", "sandboxes": [{"name": "a", "calls": ` + okCalls + `}]}`,
 		"missing sbx_path":   `{"port": 1, "sandboxes": [{"name": "a", "calls": ` + okCalls + `}]}`,
 		"relative sbx_path":  `{"port": 1, "sbx_path": "sbx", "sandboxes": [{"name": "a", "calls": ` + okCalls + `}]}`,
-		"dash secret_host":   `{"port": 1, "sbx_path": "` + sbxPath + `", "secret_host": "-x", "sandboxes": [{"name": "a", "calls": ` + okCalls + `}]}`,
-		"empty secret_host":  `{"port": 1, "sbx_path": "` + sbxPath + `", "secret_host": "", "sandboxes": [{"name": "a", "calls": ` + okCalls + `}]}`,
+		"secret_host":        `{"port": 1, "sbx_path": "` + sbxPath + `", "secret_host": "localhost", "sandboxes": [{"name": "a", "calls": ` + okCalls + `}]}`,
 		"zero timeout":       `{"port": 1, "sbx_path": "` + sbxPath + `", "timeout_seconds": 0, "sandboxes": [{"name": "a", "calls": ` + okCalls + `}]}`,
+		"negative cooldown":  `{"port": 1, "sbx_path": "` + sbxPath + `", "cooldown_seconds": -1, "sandboxes": [{"name": "a", "calls": ` + okCalls + `}]}`,
+		"huge cooldown":      `{"port": 1, "sbx_path": "` + sbxPath + `", "cooldown_seconds": 86401, "sandboxes": [{"name": "a", "calls": ` + okCalls + `}]}`,
 		"bad env name":       `{"port": 1, "sbx_path": "` + sbxPath + `", "env": {"A-B": "x"}, "sandboxes": [{"name": "a", "calls": ` + okCalls + `}]}`,
 		"no sandboxes":       base(`[]`),
 		"empty name":         base(`[{"name": "", "calls": ` + okCalls + `}]`),
 		"dash name":          base(`[{"name": "-a", "calls": ` + okCalls + `}]`),
 		"name with slash":    base(`[{"name": "a/b", "calls": ` + okCalls + `}]`),
 		"duplicate name":     base(`[{"name": "a", "calls": ` + okCalls + `}, {"name": "a", "calls": ` + okCalls + `}]`),
-		"dash placeholder":   base(`[{"name": "a", "placeholder": "--rm", "calls": ` + okCalls + `}]`),
-		"empty placeholder":  base(`[{"name": "a", "placeholder": "", "calls": ` + okCalls + `}]`),
-		"space placeholder":  base(`[{"name": "a", "placeholder": "a b", "calls": ` + okCalls + `}]`),
-		"rand placeholder":   base(`[{"name": "a", "placeholder": "sk-{rand}", "calls": ` + okCalls + `}]`),
+		"placeholder":        base(`[{"name": "a", "placeholder": "sbx-cs-x", "calls": ` + okCalls + `}]`),
 		"no calls":           base(`[{"name": "a", "calls": {}}]`),
 		"bad call name":      base(`[{"name": "a", "calls": {"a/b": ["` + tool + `"]}}]`),
 		"dot call name":      base(`[{"name": "a", "calls": {"..": ["` + tool + `"]}}]`),

@@ -1,71 +1,110 @@
-// Package sbx registers tokens with the Docker Sandboxes CLI.
+// Package sbx resolves sandbox ids to sandbox names with the Docker
+// Sandboxes CLI.
 package sbx
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
-	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
-// TokenEnv is the environment variable that carries the token placeholder
-// inside the sandbox.
-const TokenEnv = "SBX_HOSTCALL_TOKEN"
-
 const (
-	commandTimeout = 60 * time.Second
+	listTimeout    = 30 * time.Second
 	maxErrorOutput = 1024
+	runningStatus  = "running"
 )
 
-var placeholderRE = regexp.MustCompile(`^[!-~]+$`)
+var (
+	ErrNotFound   = errors.New("no sandbox has this id")
+	ErrNotRunning = errors.New("sandbox is not running")
+)
 
-// SetToken registers token as a custom secret scoped to sandbox. The token
-// is passed on stdin only, never through argv, the environment or files.
-func SetToken(ctx context.Context, sbxPath, sandbox, secretHost, placeholder, token string) error {
-	args := []string{
-		"secret", "set-custom",
-		"--sandbox", sandbox,
-		"--host", secretHost,
-		"--env", TokenEnv,
-		"--value-stdin",
-	}
-	if placeholder != "" {
-		args = append(args, "--placeholder", placeholder)
-	}
+// Lister resolves ids with "sbx ls --json". Each Resolve sees a listing
+// taken no earlier than its call; calls made while a listing is in progress
+// share its result, so at most one sbx ls runs at a time. Nothing is cached.
+type Lister struct {
+	ctx  context.Context
+	path string
 
-	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, sbxPath, args...)
-	cmd.Stdin = strings.NewReader(token)
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	cmd.WaitDelay = 5 * time.Second
-
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(strings.ReplaceAll(out.String(), token, "[REDACTED]"))
-		if len(msg) > maxErrorOutput {
-			msg = msg[:maxErrorOutput] + "..."
-		}
-		if msg == "" {
-			return fmt.Errorf("sbx secret set-custom: %w", err)
-		}
-		return fmt.Errorf("sbx secret set-custom: %w: %s", err, msg)
-	}
-	return nil
+	mu     sync.Mutex
+	flight *listing
 }
 
-// Placeholder returns the placeholder of the custom secret that sets TokenEnv
-// in sandbox's scope, or "" if there is none. Only the placeholder is read;
-// the masked secret value in the listing is ignored.
-func Placeholder(ctx context.Context, sbxPath, sandbox string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
+type listing struct {
+	done      chan struct{}
+	sandboxes []entry
+	err       error
+}
+
+type entry struct {
+	ID     *string `json:"id"`
+	Name   *string `json:"name"`
+	Status *string `json:"status"`
+}
+
+// NewLister returns a Lister that runs the sbx CLI at path. Canceling ctx
+// kills a running sbx ls.
+func NewLister(ctx context.Context, path string) *Lister {
+	return &Lister{ctx: ctx, path: path}
+}
+
+// Resolve returns the name of the sandbox whose id is id. It fails with
+// ErrNotFound if no sandbox has the id and ErrNotRunning if the sandbox is
+// not running. Any other error means the listing could not be obtained or
+// understood; callers must then treat the id as unknown.
+func (l *Lister) Resolve(ctx context.Context, id string) (string, error) {
+	f := l.join()
+	select {
+	case <-f.done:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	if f.err != nil {
+		return "", f.err
+	}
+	for _, e := range f.sandboxes {
+		if !strings.EqualFold(*e.ID, id) {
+			continue
+		}
+		if !strings.EqualFold(*e.Status, runningStatus) {
+			return *e.Name, ErrNotRunning
+		}
+		return *e.Name, nil
+	}
+	return "", ErrNotFound
+}
+
+// join returns the listing in progress, or starts one. A listing that has
+// already started may predate the caller's request only by the time it has
+// been running, which is bounded by listTimeout.
+func (l *Lister) join() *listing {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.flight != nil {
+		return l.flight
+	}
+	f := &listing{done: make(chan struct{})}
+	l.flight = f
+	go func() {
+		f.sandboxes, f.err = l.list()
+		l.mu.Lock()
+		l.flight = nil
+		l.mu.Unlock()
+		close(f.done)
+	}()
+	return f
+}
+
+func (l *Lister) list() ([]entry, error) {
+	ctx, cancel := context.WithTimeout(l.ctx, listTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, sbxPath, "secret", "ls", "--json", "--sandbox", sandbox)
+	cmd := exec.CommandContext(ctx, l.path, "ls", "--json")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -77,33 +116,21 @@ func Placeholder(ctx context.Context, sbxPath, sandbox string) (string, error) {
 			msg = msg[:maxErrorOutput] + "..."
 		}
 		if msg == "" {
-			return "", fmt.Errorf("sbx secret ls: %w", err)
+			return nil, fmt.Errorf("sbx ls: %w", err)
 		}
-		return "", fmt.Errorf("sbx secret ls: %w: %s", err, msg)
+		return nil, fmt.Errorf("sbx ls: %w: %s", err, msg)
 	}
 
-	var list struct {
-		CustomSecrets []struct {
-			Scope       string `json:"scope"`
-			Env         string `json:"env"`
-			Placeholder string `json:"placeholder"`
-		} `json:"custom_secrets"`
-	}
+	var list []entry
 	if err := json.Unmarshal(stdout.Bytes(), &list); err != nil {
-		return "", fmt.Errorf("sbx secret ls: cannot parse the output: %w", err)
+		return nil, fmt.Errorf("sbx ls: cannot parse the output as an array of sandboxes: %w", err)
 	}
-	found := ""
-	for _, s := range list.CustomSecrets {
-		if s.Scope != sandbox || s.Env != TokenEnv {
-			continue
+	// Fail closed on an unexpected shape rather than guess which field
+	// holds what.
+	for i, e := range list {
+		if e.ID == nil || e.Name == nil || e.Status == nil || *e.ID == "" || *e.Name == "" {
+			return nil, fmt.Errorf("sbx ls: entry %d lacks a string id, name or status", i)
 		}
-		if found != "" {
-			return "", fmt.Errorf("sbx secret ls: more than one custom secret sets %s in scope %q", TokenEnv, sandbox)
-		}
-		if !placeholderRE.MatchString(s.Placeholder) || strings.HasPrefix(s.Placeholder, "-") {
-			return "", fmt.Errorf("sbx secret ls: unexpected placeholder %q for %s in scope %q", s.Placeholder, TokenEnv, sandbox)
-		}
-		found = s.Placeholder
 	}
-	return found, nil
+	return list, nil
 }

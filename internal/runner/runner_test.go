@@ -24,17 +24,24 @@ func script(t *testing.T, body string) string {
 }
 
 func newRunner(timeout time.Duration) *Runner {
-	return New(MergeEnv(os.Environ(), nil), timeout, false)
+	return New(MergeEnv(os.Environ(), nil), timeout, 0, false)
 }
 
-func TestRunStdout(t *testing.T) {
-	cmd := script(t, `printf '%s|' "$@"; echo oops >&2`)
-	res, err := newRunner(5*time.Second).Run(context.Background(), []string{cmd, "a b", "$HOME", "*"})
+// output returns a path in a fresh directory for a command to write to.
+func output(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(t.TempDir(), "out")
+}
+
+func TestRunArgv(t *testing.T) {
+	cmd := script(t, `out=$1; shift; printf '%s|' "$@" > "$out"; echo oops >&2`)
+	out := output(t)
+	res, err := newRunner(5*time.Second).Run(context.Background(), []string{cmd, out, "a b", "$HOME", "*"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := string(res.Stdout); got != "a b|$HOME|*|" {
-		t.Errorf("stdout = %q", got)
+	if got := read(t, out); got != "a b|$HOME|*|" {
+		t.Errorf("argv = %q", got)
 	}
 	if res.Stderr != nil {
 		t.Errorf("stderr captured without debug: %q", res.Stderr)
@@ -43,38 +50,57 @@ func TestRunStdout(t *testing.T) {
 
 func TestRunCapturesStderr(t *testing.T) {
 	cmd := script(t, `echo out; echo diagnostics >&2`)
-	res, err := New(nil, 5*time.Second, true).Run(context.Background(), []string{cmd})
+	res, err := New(nil, 5*time.Second, 0, true).Run(context.Background(), []string{cmd})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(res.Stdout) != "out\n" || string(res.Stderr) != "diagnostics\n" {
-		t.Errorf("stdout = %q, stderr = %q", res.Stdout, res.Stderr)
+	if string(res.Stderr) != "diagnostics\n" {
+		t.Errorf("stderr = %q", res.Stderr)
 	}
 }
 
-func TestRunStdinIsDevNull(t *testing.T) {
-	cmd := script(t, `cat; echo done`)
-	res, err := newRunner(5*time.Second).Run(context.Background(), []string{cmd})
-	if err != nil {
+func TestRunStdinAndStdoutAreDevNull(t *testing.T) {
+	cmd := script(t, `cat > "$1.stdin"; [ /dev/stdout -ef /dev/null ] && echo null > "$1"`)
+	out := output(t)
+	if _, err := newRunner(5*time.Second).Run(context.Background(), []string{cmd, out}); err != nil {
 		t.Fatal(err)
 	}
-	if string(res.Stdout) != "done\n" {
-		t.Errorf("stdout = %q", res.Stdout)
+	if got := read(t, out+".stdin"); got != "" {
+		t.Errorf("stdin = %q", got)
+	}
+	if got := read(t, out); got != "null\n" {
+		t.Errorf("stdout is not /dev/null: %q", got)
+	}
+}
+
+func TestRunLargeStdoutIsDiscarded(t *testing.T) {
+	cmd := script(t, `head -c 4194304 /dev/zero`)
+	if _, err := newRunner(10*time.Second).Run(context.Background(), []string{cmd}); err != nil {
+		t.Errorf("err = %v", err)
 	}
 }
 
 func TestRunEnv(t *testing.T) {
-	cmd := script(t, `printf '%s,%s' "$SBX_HOSTCALL_TEST_A" "$SBX_HOSTCALL_TEST_B"`)
+	cmd := script(t, `printf '%s,%s' "$SBX_HOSTCALL_TEST_A" "$SBX_HOSTCALL_TEST_B" > "$1"`)
 	t.Setenv("SBX_HOSTCALL_TEST_A", "from-daemon")
 	t.Setenv("SBX_HOSTCALL_TEST_B", "replaced")
 	env := MergeEnv(os.Environ(), map[string]string{"SBX_HOSTCALL_TEST_B": "overlay"})
-	res, err := New(env, 5*time.Second, false).Run(context.Background(), []string{cmd})
+	out := output(t)
+	if _, err := New(env, 5*time.Second, 0, false).Run(context.Background(), []string{cmd, out}); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, out); got != "from-daemon,overlay" {
+		t.Errorf("env = %q", got)
+	}
+}
+
+func read(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := string(res.Stdout); got != "from-daemon,overlay" {
-		t.Errorf("stdout = %q", got)
-	}
+	return string(b)
 }
 
 func TestMergeEnv(t *testing.T) {
@@ -87,25 +113,16 @@ func TestMergeEnv(t *testing.T) {
 
 func TestRunNonZeroExit(t *testing.T) {
 	cmd := script(t, `echo partial; exit 7`)
-	res, err := newRunner(5*time.Second).Run(context.Background(), []string{cmd})
-	if !errors.Is(err, ErrFailed) {
+	if _, err := newRunner(5*time.Second).Run(context.Background(), []string{cmd}); !errors.Is(err, ErrFailed) {
 		t.Fatalf("err = %v, want ErrFailed", err)
-	}
-	if res.Stdout != nil {
-		t.Errorf("stdout returned on failure: %q", res.Stdout)
 	}
 }
 
-func TestRunOutputLimit(t *testing.T) {
-	cmd := script(t, `head -c "$1" /dev/zero`)
-	r := newRunner(10 * time.Second)
-
-	res, err := r.Run(context.Background(), []string{cmd, strconv.Itoa(MaxOutput)})
-	if err != nil || len(res.Stdout) != MaxOutput {
-		t.Fatalf("exactly 1 MiB: err = %v, len = %d", err, len(res.Stdout))
-	}
-	if _, err := r.Run(context.Background(), []string{cmd, strconv.Itoa(MaxOutput + 1)}); !errors.Is(err, ErrOutputTooLarge) {
-		t.Fatalf("1 MiB + 1: err = %v, want ErrOutputTooLarge", err)
+func TestRunStderrLimit(t *testing.T) {
+	cmd := script(t, `head -c 200000 /dev/zero >&2`)
+	res, err := New(nil, 10*time.Second, 0, true).Run(context.Background(), []string{cmd})
+	if err != nil || len(res.Stderr) != maxStderr {
+		t.Errorf("err = %v, len = %d", err, len(res.Stderr))
 	}
 }
 
@@ -246,5 +263,129 @@ func TestRunMissingExecutable(t *testing.T) {
 	_, err := newRunner(time.Second).Run(context.Background(), []string{filepath.Join(t.TempDir(), "missing")})
 	if !errors.Is(err, ErrFailed) {
 		t.Errorf("err = %v, want ErrFailed", err)
+	}
+}
+
+// countingScript appends a line to its first argument on every run and
+// exits with the status in the file named by its second argument, or 0.
+func countingScript(t *testing.T) string {
+	return script(t, `echo run >> "$1"; exit "$(cat "$2" 2>/dev/null || echo 0)"`)
+}
+
+func runs(t *testing.T, path string) int {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return 0
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Count(string(b), "\n")
+}
+
+func TestCooldownAfterFailure(t *testing.T) {
+	dir := t.TempDir()
+	count, status := filepath.Join(dir, "count"), filepath.Join(dir, "status")
+	cmd := countingScript(t)
+	if err := os.WriteFile(status, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := New(nil, 5*time.Second, 300*time.Millisecond, false)
+	argv := []string{cmd, count, status}
+	ctx := context.Background()
+
+	if _, err := r.Run(ctx, argv); !errors.Is(err, ErrFailed) {
+		t.Fatalf("first run: %v", err)
+	}
+	if _, err := r.Run(ctx, argv); !errors.Is(err, ErrCoolingDown) {
+		t.Fatalf("during cooldown: %v", err)
+	}
+	if n := runs(t, count); n != 1 {
+		t.Fatalf("ran %d times during cooldown", n)
+	}
+	// Another argv is not affected.
+	if _, err := r.Run(ctx, []string{cmd, filepath.Join(dir, "other")}); err != nil {
+		t.Errorf("other argv: %v", err)
+	}
+
+	time.Sleep(350 * time.Millisecond)
+	os.Remove(status)
+	if _, err := r.Run(ctx, argv); err != nil {
+		t.Fatalf("after cooldown: %v", err)
+	}
+	// Success sets no cooldown.
+	if _, err := r.Run(ctx, argv); err != nil {
+		t.Fatalf("after success: %v", err)
+	}
+	if n := runs(t, count); n != 3 {
+		t.Errorf("ran %d times, want 3", n)
+	}
+}
+
+func TestCooldownDisabled(t *testing.T) {
+	r := New(nil, 5*time.Second, 0, false)
+	cmd := script(t, `exit 1`)
+	for i := 0; i < 2; i++ {
+		if _, err := r.Run(context.Background(), []string{cmd}); !errors.Is(err, ErrFailed) {
+			t.Errorf("run %d: %v", i, err)
+		}
+	}
+}
+
+func TestCooldownAfterTimeout(t *testing.T) {
+	r := New(nil, 200*time.Millisecond, time.Minute, false)
+	cmd := script(t, `exec sleep 5`)
+	if _, err := r.Run(context.Background(), []string{cmd}); !errors.Is(err, ErrTimeout) {
+		t.Fatalf("first: %v", err)
+	}
+	if _, err := r.Run(context.Background(), []string{cmd}); !errors.Is(err, ErrCoolingDown) {
+		t.Errorf("second: %v", err)
+	}
+}
+
+func TestNoCooldownAfterCancel(t *testing.T) {
+	flag := filepath.Join(t.TempDir(), "slow")
+	if err := os.WriteFile(flag, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := script(t, `[ -e "$1" ] && exec sleep 5; exit 0`)
+	r := New(nil, 5*time.Second, time.Minute, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	// A deadline of the caller's context is a cancellation, not a timeout.
+	if _, err := r.Run(ctx, []string{cmd, flag}); !errors.Is(err, ErrCanceled) {
+		t.Fatalf("first: %v", err)
+	}
+	os.Remove(flag)
+	if _, err := r.Run(context.Background(), []string{cmd, flag}); err != nil {
+		t.Errorf("after cancel: %v", err)
+	}
+}
+
+func TestQueuedRunsSeeCooldown(t *testing.T) {
+	dir := t.TempDir()
+	count := filepath.Join(dir, "count")
+	cmd := script(t, `echo run >> "$1"; sleep 0.3; exit 1`)
+	r := New(nil, 5*time.Second, time.Minute, false)
+	var wg sync.WaitGroup
+	errs := make([]error, 3)
+	for i := range errs {
+		wg.Go(func() { _, errs[i] = r.Run(context.Background(), []string{cmd, count}) })
+	}
+	wg.Wait()
+	failed, cooling := 0, 0
+	for _, err := range errs {
+		switch {
+		case errors.Is(err, ErrFailed):
+			failed++
+		case errors.Is(err, ErrCoolingDown):
+			cooling++
+		default:
+			t.Errorf("unexpected err %v", err)
+		}
+	}
+	if failed != 1 || cooling != 2 || runs(t, count) != 1 {
+		t.Errorf("failed = %d, cooling = %d, runs = %d", failed, cooling, runs(t, count))
 	}
 }

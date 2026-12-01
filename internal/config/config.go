@@ -15,53 +15,49 @@ import (
 )
 
 const (
-	// DefaultSecretHost is matched by the sbx proxy against the request after
-	// it has rewritten host.docker.internal to localhost, so a secret scoped
-	// to host.docker.internal is never substituted.
-	DefaultSecretHost     = "localhost"
-	DefaultTimeoutSeconds = 300
-	maxTimeoutSeconds     = 86400
-	maxPlaceholderLen     = 256
+	DefaultTimeoutSeconds  = 300
+	DefaultCooldownSeconds = 30
+	maxTimeoutSeconds      = 86400
+	maxCooldownSeconds     = 86400
 )
 
 var (
+	// Sandbox names are matched against the names sbx reports and are often
+	// written into argv for sbx, so they must not start with '-'.
 	sandboxNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
-	callNameRE    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
-	secretHostRE  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,252}(:[0-9]{1,5})?$`)
-	placeholderRE = regexp.MustCompile(`^[!-~]+$`)
-	envNameRE     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	// Call names are single URL path segments.
+	callNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+	envNameRE  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
 
 // Config is a validated configuration with defaults applied.
 type Config struct {
-	Port       int
-	SbxPath    string
-	SecretHost string
-	Timeout    time.Duration
-	Env        map[string]string
-	Sandboxes  []Sandbox
+	Port      int
+	SbxPath   string
+	Timeout   time.Duration
+	Cooldown  time.Duration
+	Env       map[string]string
+	Sandboxes []Sandbox
 }
 
 // Sandbox maps one sbx sandbox to the calls it may make.
 type Sandbox struct {
-	Name        string
-	Placeholder string
-	Calls       map[string][]string
+	Name  string
+	Calls map[string][]string
 }
 
 type fileConfig struct {
-	Port           *int              `json:"port"`
-	SbxPath        string            `json:"sbx_path"`
-	SecretHost     *string           `json:"secret_host"`
-	TimeoutSeconds *int              `json:"timeout_seconds"`
-	Env            map[string]string `json:"env"`
-	Sandboxes      []fileSandbox     `json:"sandboxes"`
+	Port            *int              `json:"port"`
+	SbxPath         string            `json:"sbx_path"`
+	TimeoutSeconds  *int              `json:"timeout_seconds"`
+	CooldownSeconds *int              `json:"cooldown_seconds"`
+	Env             map[string]string `json:"env"`
+	Sandboxes       []fileSandbox     `json:"sandboxes"`
 }
 
 type fileSandbox struct {
-	Name        string              `json:"name"`
-	Placeholder *string             `json:"placeholder"`
-	Calls       map[string][]string `json:"calls"`
+	Name  string              `json:"name"`
+	Calls map[string][]string `json:"calls"`
 }
 
 // Load reads and validates the configuration file at path.
@@ -93,9 +89,9 @@ func Parse(data []byte) (*Config, error) {
 
 func (f *fileConfig) validate() (*Config, error) {
 	cfg := &Config{
-		SecretHost: DefaultSecretHost,
-		Timeout:    DefaultTimeoutSeconds * time.Second,
-		Env:        map[string]string{},
+		Timeout:  DefaultTimeoutSeconds * time.Second,
+		Cooldown: DefaultCooldownSeconds * time.Second,
+		Env:      map[string]string{},
 	}
 
 	if f.Port == nil {
@@ -114,18 +110,18 @@ func (f *fileConfig) validate() (*Config, error) {
 	}
 	cfg.SbxPath = f.SbxPath
 
-	if f.SecretHost != nil {
-		if !secretHostRE.MatchString(*f.SecretHost) {
-			return nil, fmt.Errorf("secret_host %q is not a valid host name", *f.SecretHost)
-		}
-		cfg.SecretHost = *f.SecretHost
-	}
-
 	if f.TimeoutSeconds != nil {
 		if *f.TimeoutSeconds < 1 || *f.TimeoutSeconds > maxTimeoutSeconds {
 			return nil, fmt.Errorf("timeout_seconds must be between 1 and %d", maxTimeoutSeconds)
 		}
 		cfg.Timeout = time.Duration(*f.TimeoutSeconds) * time.Second
+	}
+
+	if f.CooldownSeconds != nil {
+		if *f.CooldownSeconds < 0 || *f.CooldownSeconds > maxCooldownSeconds {
+			return nil, fmt.Errorf("cooldown_seconds must be between 0 and %d", maxCooldownSeconds)
+		}
+		cfg.Cooldown = time.Duration(*f.CooldownSeconds) * time.Second
 	}
 
 	for k, v := range f.Env {
@@ -161,17 +157,6 @@ func (f *fileSandbox) validate() (Sandbox, error) {
 		return Sandbox{}, fmt.Errorf("name %q is not a valid sandbox name", f.Name)
 	}
 	sb := Sandbox{Name: f.Name, Calls: map[string][]string{}}
-
-	if f.Placeholder != nil {
-		p := *f.Placeholder
-		if !placeholderRE.MatchString(p) || strings.HasPrefix(p, "-") || len(p) > maxPlaceholderLen {
-			return Sandbox{}, fmt.Errorf("placeholder %q must be printable ASCII without spaces and must not start with '-'", p)
-		}
-		if strings.Contains(p, "{rand}") {
-			return Sandbox{}, fmt.Errorf("placeholder %q must not contain {rand}: it must be the same on every start", p)
-		}
-		sb.Placeholder = p
-	}
 
 	if len(f.Calls) == 0 {
 		return Sandbox{}, fmt.Errorf("sandbox %q: calls must not be empty", f.Name)
